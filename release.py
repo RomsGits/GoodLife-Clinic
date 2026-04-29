@@ -10,23 +10,61 @@ from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "GoodLifeClinic.db"
-SQL_PATH = BASE_DIR / "курсач1.sql"
+DB_PATH = BASE_DIR / "GoodLifeClinic.db"       # шлях до файлу бази даних
+SQL_PATH = BASE_DIR / "курсач1.sql"             # шлях до SQL-схеми
+
+# Облікові дані адміна за замовчуванням
 DEFAULT_ADMIN_USERNAME = "admin"
 DEFAULT_ADMIN_PASSWORD = "123"
 DEFAULT_ADMIN_HASH = hashlib.sha256(DEFAULT_ADMIN_PASSWORD.encode("utf-8")).hexdigest()
+
 VALID_USER_ROLES = {"admin", "doctor", "nurse", "registrar", "patient", "pending_doctor"}
-# Максимальна кількість лікарів однієї спеціалізації (для курсової — 3)
-MAX_DOCTORS_PER_SPECIALIZATION = 3
-# Загальний ліміт лікарів
-MAX_TOTAL_DOCTORS = 15
-# Загальний ліміт пацієнтів
-MAX_TOTAL_PATIENTS = 20
+
+# Ліміти кількості записів
+MAX_TOTAL_PATIENTS = 20             # максимум пацієнтів у системі
+MAX_TOTAL_DOCTORS = 30              # максимум лікарів у системі
+MAX_DOCTORS_PER_SPECIALIZATION = 5 # максимум лікарів однієї спеціалізації
 
 
+
+# --- Утиліти ---
 
 def hash_password(password):
+    """Повертає SHA-256 хеш пароля."""
     return hashlib.sha256((password or "").encode("utf-8")).hexdigest()
+
+
+# Перехоплюємо всі функції messagebox — гарантуємо topmost через тимчасове вікно
+_orig_showerror    = messagebox.showerror
+_orig_showinfo     = messagebox.showinfo
+_orig_showwarning  = messagebox.showwarning
+_orig_askyesno     = messagebox.askyesno
+
+def _topmost_dialog(orig_fn, title, message, **kwargs):
+    """Показує діалог і гарантує що він поверх усіх вікон."""
+    parent = kwargs.pop("parent", None)
+    # Створюємо тимчасове невидиме вікно-посередник яке буде topmost
+    try:
+        _tmp = tk.Toplevel(parent if parent else root)
+    except Exception:
+        return orig_fn(title, message, **kwargs)
+    _tmp.withdraw()
+    _tmp.attributes("-topmost", True)
+    _tmp.focus_force()
+    kwargs["parent"] = _tmp
+    try:
+        result = orig_fn(title, message, **kwargs)
+    finally:
+        try:
+            _tmp.destroy()
+        except Exception:
+            pass
+    return result
+
+messagebox.showerror   = lambda title="", message="", **kw: _topmost_dialog(_orig_showerror,   title, message, **kw)
+messagebox.showinfo    = lambda title="", message="", **kw: _topmost_dialog(_orig_showinfo,    title, message, **kw)
+messagebox.showwarning = lambda title="", message="", **kw: _topmost_dialog(_orig_showwarning, title, message, **kw)
+messagebox.askyesno    = lambda title="", message="", **kw: _topmost_dialog(_orig_askyesno,    title, message, **kw)
 
 
 
@@ -87,6 +125,7 @@ def normalize_patient_gender(value):
 
 
 def connect_db(path=DB_PATH):
+    """Відкриває з'єднання з SQLite БД і вмикає зовнішні ключі."""
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -110,11 +149,13 @@ def initialize_database():
     conn = connect_db(DB_PATH)
     try:
         conn.executescript(SQL_PATH.read_text(encoding="utf-8-sig"))
-        # Міграція: додаємо family_doctor якщо колонки немає (стара БД)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(Users)")}
         if "family_doctor" not in cols:
             conn.execute("ALTER TABLE Users ADD COLUMN family_doctor TEXT")
-        # Додаємо адміна якщо його немає
+        # Міграція: owner_username зберігає логін лікаря, який створив послугу
+        proc_cols = {r[1] for r in conn.execute("PRAGMA table_info(Procedures)")}
+        if "owner_username" not in proc_cols:
+            conn.execute("ALTER TABLE Procedures ADD COLUMN owner_username TEXT")
         if not conn.execute("SELECT 1 FROM Users WHERE username=?",
                             (DEFAULT_ADMIN_USERNAME,)).fetchone():
             conn.execute(
@@ -156,7 +197,8 @@ def _apply_ttk_style():
 _open_windows = {}
 
 def open_single_window(key, builder_fn):
-    """Якщо вікно вже відкрите — просто підняти його вперед. Інакше — створити нове."""
+    """Якщо вікно вже відкрите — підняти його вперед. Інакше — створити нове.
+    key — унікальний рядок для ідентифікації вікна."""
     existing = _open_windows.get(key)
     if existing and existing.winfo_exists():
         existing.lift()
@@ -177,6 +219,21 @@ COLORS = {
 }
 
 
+def fit_window(win, w=None, h=None):
+    """Центрує вікно на екрані і обмежує висоту щоб воно не виходило за межі екрану."""
+    win.update_idletasks()
+    sw = win.winfo_screenwidth()
+    sh = win.winfo_screenheight()
+    usable_h = sh - 60  # залишаємо місце для панелі задач
+    req_w = w if w else win.winfo_reqwidth()
+    req_h = h if h else win.winfo_reqheight()
+    final_w = min(req_w, sw - 40)
+    final_h = min(req_h, usable_h)
+    x = max(0, (sw - final_w) // 2)
+    y = max(0, (sh - final_h) // 2 - 30)
+    win.geometry(f"{final_w}x{final_h}+{x}+{y}")
+
+
 def get_user_role(username):
     if not username:
         return None
@@ -195,16 +252,14 @@ def set_logged_in_user(username, role):
     login_win.withdraw()
     # Очистка рядок пошуку при вході
     try:
-        ent_search.delete(0, tk.END)
-        ent_search.insert(0, _SEARCH_PLACEHOLDER)
-        ent_search.configure(fg="grey")
-        search_var.set("")
+        _set_placeholder_text()
     except Exception:
         pass
     update_navigation(role)
 
 
 def fetch_patient_rows(search_text=""):
+    """Повертає список пацієнтів з Patients + Users. При search_text — фільтрує по ПІБ/телефону/логіну."""
     base = (
         "SELECT p.patient_id, u.username,"
         " p.last_name || ' ' || p.first_name AS full_name,"
@@ -255,14 +310,12 @@ def logout_process():
     btn_login_header.pack(side="right", padx=20)
     search_bar.pack_forget()
     # Очищаємо рядок пошуку
-    ent_search.delete(0, tk.END)
-    ent_search.insert(0, _SEARCH_PLACEHOLDER)
-    ent_search.configure(fg="grey")
-    search_var.set("")
+    _set_placeholder_text()
     update_navigation(None)
     messagebox.showinfo("Вихід", "Ви вийшли з системи")
 
 def login_process():
+    """Перевіряє логін/пароль і виконує вхід. pending_doctor отримує повідомлення про очікування."""
     u, p = ent_user.get(), ent_pass.get()
 
     cur.execute(
@@ -309,7 +362,7 @@ def register_process():
 def _build_register_window():
     reg_win = tk.Toplevel(root)
     reg_win.title("Реєстрація")
-    reg_win.geometry("400x620")
+    fit_window(reg_win, 400, 620)
     c = COLORS[THEME_MODE]
     reg_win.configure(bg=c["panel"])
 
@@ -715,18 +768,21 @@ def toggle_theme():
         if isinstance(window, tk.Toplevel):
             window.configure(bg=c["bg"])
             update_widget_theme(window, c)
-    search_bar.configure(bg=c["bg"], highlightbackground="#007BFF")
-    if ent_search.get() != _SEARCH_PLACEHOLDER:
-        ent_search.configure(bg=c["bg"] if THEME_MODE == "dark" else "#FFFFFF", fg=c["text"])
+    _sf_bg = _SEARCH_FIELD_BG_DARK if THEME_MODE == "dark" else _SEARCH_FIELD_BG_LIGHT
+    search_bar.configure(bg=_sf_bg, highlightbackground="#007BFF")
+    # Плейсхолдер: у темній темі — світло-сірий (#888), у світлій — #adb5bd
+    _placeholder_fg = "#888888" if THEME_MODE == "dark" else "#adb5bd"
+    if _is_placeholder_text(ent_search.get()):
+        ent_search.configure(bg=_sf_bg, fg=_placeholder_fg)
     else:
-        ent_search.configure(bg=c["bg"] if THEME_MODE == "dark" else "#FFFFFF")
+        ent_search.configure(bg=_sf_bg, fg=c["text"])
     _hdr_bg2 = "#3E3E3F" if THEME_MODE == "dark" else "#007BFF"
     for _hbtn2 in (btn_login_header, btn_reg_header):
         try:
             _hbtn2.configure(bg=_hdr_bg2, fg="white")
         except Exception:
             pass
-    # Update user_menu_btn
+    # Оновлюємо кнопку меню користувача
     try:
         user_menu_btn.configure(bg=c["panel"], fg=c["text"])
     except Exception:
@@ -788,7 +844,7 @@ def _build_settings_window():
 
     settings_win = tk.Toplevel(root)
     settings_win.title("Налаштування")
-    settings_win.geometry("400x500")
+    fit_window(settings_win, 400, 500)
     c = COLORS[THEME_MODE]
     settings_win.configure(bg=c["panel"])
     
@@ -911,8 +967,31 @@ label_subtitle = tk.Label(main_frame, text="Увійдіть або зареєс
                            font=("Segoe UI", 13), bg="#F8F9FA", fg="#6c757d")
 label_subtitle.pack(pady=(0, 30))
 
-# Пошук — контейнер із синьою рамкою
-search_bar = tk.Frame(main_frame, bg="#FFFFFF", highlightbackground="#007BFF", highlightthickness=2)
+# Динамічний плейсхолдер залежно від фільтру та ролі
+def _get_placeholder():
+    role = get_user_role(curr_user) if curr_user else None
+    try:
+        f = filter_var.get()
+    except Exception:
+        f = "Лікарі"
+    if role == "admin":
+        if f == "Пацієнти":
+            return "Для пошуку введіть айді, ПІБ, або номер тел. пацієнта"
+        else:
+            return "Для пошуку введіть айді, ПІБ, або спец. лікаря"
+    else:
+        if f == "Пацієнти":
+            return "Для пошуку введіть ПІБ, або номер тел. пацієнта"
+        else:
+            return "Для пошуку введіть ПІБ, або спец. лікаря"
+
+_SEARCH_PLACEHOLDER = "Для пошуку введіть ПІБ, або спец. лікаря"
+_SEARCH_FIELD_BG_LIGHT = "#E9ECEF"
+_SEARCH_FIELD_BG_DARK  = "#232324"   
+
+
+search_bar = tk.Frame(main_frame, bg=_SEARCH_FIELD_BG_LIGHT,
+                      highlightbackground="#007BFF", highlightthickness=2)
 
 # Фільтр Пацієнти / Лікарі
 filter_var = tk.StringVar(value="Лікарі")
@@ -920,30 +999,66 @@ combo_filter = ttk.Combobox(search_bar, textvariable=filter_var,
                              values=["Лікарі", "Пацієнти"], state="readonly",
                              width=10, font=("Segoe UI", 12))
 
-_SEARCH_PLACEHOLDER = "Введіть ПІБ або спеціальність..."
-
-# Поле вводу
 search_var = tk.StringVar()
-ent_search = tk.Entry(search_bar, textvariable=search_var, font=("Segoe UI", 14), width=30,
-                       relief="flat", bg="#FFFFFF", fg="#adb5bd")
+ent_search = tk.Entry(search_bar, font=("Segoe UI", 14), width=45,
+                       relief="flat", bg=_SEARCH_FIELD_BG_LIGHT, fg="#adb5bd")
 ent_search.insert(0, _SEARCH_PLACEHOLDER)
 ent_search.pack(side="left", padx=10, pady=10)
 
+def _is_placeholder_text(text):
+    placeholders = {
+        "Для пошуку введіть ID, ПІБ, або спец. лікаря",
+        "Для пошуку введіть айді, ПІБ, або номер тел. пацієнта",
+        "Для пошуку введіть айді, ПІБ, або номер тел. пацієнта",
+        "Для пошуку введіть айді, ПІБ, або номер тел. пацієнта",
+        "Введіть ПІБ, спеціальність, або пошук по ПІБ, спеціальності",
+        _SEARCH_PLACEHOLDER,
+    }
+    return text in placeholders
+
+def _set_placeholder_text():
+    ph = _get_placeholder()
+    _ph_fg = "#888888" if THEME_MODE == "dark" else "#adb5bd"
+    ent_search.delete(0, tk.END)
+    ent_search.insert(0, ph)
+    ent_search.configure(fg=_ph_fg)
+
 def _search_focus_in(event):
-    if ent_search.get() == _SEARCH_PLACEHOLDER:
+    if _is_placeholder_text(ent_search.get()):
         ent_search.delete(0, tk.END)
-        c = COLORS[THEME_MODE]
-        ent_search.configure(fg=c["text"])
+        ent_search.configure(fg=COLORS[THEME_MODE]["text"])
 
 def _search_focus_out(event):
     if not ent_search.get().strip():
-        ent_search.configure(fg="#adb5bd")
-        ent_search.insert(0, _SEARCH_PLACEHOLDER)
-    # Delay hiding so clicks on dropdown can register first
+        _set_placeholder_text()
+    # Затримка перед приховуванням щоб кліки на випадаючий список встигли спрацювати
     root.after(300, _hide_search_dropdown)
 
 ent_search.bind("<FocusIn>", _search_focus_in)
 ent_search.bind("<FocusOut>", _search_focus_out)
+
+def _search_key_press(event):
+    """При натисканні клавіші — якщо поле містить підказку, очищаємо перед вставкою символу."""
+    if event.char and event.char.isprintable() and _is_placeholder_text(ent_search.get()):
+        ent_search.delete(0, tk.END)
+        ent_search.configure(fg=COLORS[THEME_MODE]["text"])
+
+ent_search.bind("<KeyPress>", _search_key_press)
+
+def _on_root_click_restore_placeholder(event):
+    """Якщо клікнули не по полю пошуку — повертаємо плейсхолдер і знімаємо фокус."""
+    widget = event.widget
+    if widget is ent_search:
+        return
+    if _is_placeholder_text(ent_search.get()) or not ent_search.get().strip():
+        _set_placeholder_text()
+    try:
+        if root.focus_get() is ent_search:
+            root.focus()
+    except Exception:
+        pass
+
+root.bind("<Button-1>", _on_root_click_restore_placeholder, add="+")
 
 # Live-dropdown для пошуку
 _search_dropdown_win = [None]
@@ -992,9 +1107,7 @@ def _show_search_dropdown(rows, f_val):
             def on_pick_doc(row=r):
                 _hide_search_dropdown()
                 ent_search.delete(0, tk.END)
-                ent_search.insert(0, _SEARCH_PLACEHOLDER)
-                ent_search.configure(fg="grey")
-                search_var.set("")
+                _set_placeholder_text()
                 if user_role == "patient":
                     existing = _open_windows.pop("booking", None)
                     if existing and existing.winfo_exists():
@@ -1012,9 +1125,7 @@ def _show_search_dropdown(rows, f_val):
             def on_pick_pat(row=r):
                 _hide_search_dropdown()
                 ent_search.delete(0, tk.END)
-                ent_search.insert(0, _SEARCH_PLACEHOLDER)
-                ent_search.configure(fg="grey")
-                search_var.set("")
+                _set_placeholder_text()
                 _open_patients_fresh(initial_search=row[2] or "")
             c_drop = COLORS[THEME_MODE]
             btn = tk.Button(dw, text=label_text, font=("Segoe UI", 11), anchor="w",
@@ -1043,27 +1154,37 @@ def _show_search_dropdown(rows, f_val):
     root.after(200, _bind_root_click)
 
 def _live_search(event=None):
-    typed = search_var.get().strip()
-    if not typed or typed == _SEARCH_PLACEHOLDER:
+    typed = ent_search.get().strip()
+    if not typed or _is_placeholder_text(typed):
         _hide_search_dropdown()
         return
     q = f"%{typed}%"
     f_val = filter_var.get()
     if f_val == "Лікарі":
-        cur.execute("""SELECT username, full_name, specialization, phone FROM Users
-                       WHERE role='doctor' AND (full_name LIKE ? OR specialization LIKE ?)
+        user_role_s = get_user_role(curr_user)
+        head_filter = "AND COALESCE(specialization,'') != 'Завідуючий'" if user_role_s == "patient" else ""
+        cur.execute(f"""SELECT username, full_name, specialization, phone FROM Users
+                       WHERE role='doctor' {head_filter}
+                       AND (full_name LIKE ? OR specialization LIKE ?)
                        ORDER BY full_name LIMIT 8""", (q, q))
         rows = cur.fetchall()
     else:
         rows = fetch_patient_rows(q)
     _show_search_dropdown(rows, f_val)
 
-search_var.trace_add("write", lambda *a: _live_search())
-filter_var.trace_add("write", lambda *a: _live_search())
+ent_search.bind("<KeyRelease>", _live_search)
+
+def _on_filter_change(*args):
+    # Оновлення підказки в пошуковому полі при зміні фільтру
+    if _is_placeholder_text(ent_search.get()) or not ent_search.get().strip():
+        _set_placeholder_text()
+    _live_search()
+
+filter_var.trace_add("write", _on_filter_change)
 
 def do_search():
-    typed = search_var.get().strip()
-    if not typed or typed == _SEARCH_PLACEHOLDER:
+    typed = ent_search.get().strip()
+    if not typed or _is_placeholder_text(typed):
         messagebox.showwarning("Пошук", "Введіть ім'я для пошуку!")
         return
     _hide_search_dropdown()
@@ -1072,11 +1193,8 @@ def do_search():
         _open_doctors_fresh(initial_search=typed)
     else:
         _open_patients_fresh(initial_search=typed)
-    # Очищаємо рядок пошуку після відкриття результатів
-    ent_search.delete(0, tk.END)
-    ent_search.insert(0, _SEARCH_PLACEHOLDER)
-    ent_search.configure(fg="grey")
-    search_var.set("")
+    # Очищення рядку пошуку після відкриття результатів
+    _set_placeholder_text()
 
 btn_search = tk.Button(search_bar, text="🔍 Пошук", font=("Segoe UI", 12, "bold"),
                         bg="#007BFF", fg="white", relief="flat", cursor="hand2",
@@ -1084,55 +1202,7 @@ btn_search = tk.Button(search_bar, text="🔍 Пошук", font=("Segoe UI", 12,
 btn_search.pack(side="left", padx=(0, 10), pady=8)
 ent_search.bind("<Return>", lambda e: do_search())
 
-def open_search_results_doctors(rows):
-    win = tk.Toplevel(root)
-    win.title("Результати пошуку — Лікарі")
-    win.geometry("750x450")
-    c = COLORS[THEME_MODE]
-    win.configure(bg=c["bg"])
-    tk.Label(win, text=f"Знайдено лікарів: {len(rows)}", font=("Segoe UI", 12, "bold"),
-             bg=c["bg"], fg=c["text"]).pack(pady=8)
-    cols = ("ПІБ", "Спеціальність", "Телефон")
-    tree = ttk.Treeview(win, columns=cols, show="headings")
-    for col in cols:
-        tree.heading(col, text=col)
-        tree.column(col, width=220)
-    tree.pack(fill="both", expand=True, padx=10, pady=5)
-    for r in rows:
-        tree.insert("", "end", values=(r[1], r[2] or "—", r[3] or "—"))
 
-    # Якщо роль 'пацієнт'
-    user_role = get_user_role(curr_user)
-
-    if user_role == "patient":
-        def book_selected():
-            sel = tree.selection()
-            if not sel:
-                messagebox.showwarning("Увага", "Виберіть лікаря!")
-                return
-            idx = tree.index(sel[0])
-            doc_username = rows[idx][0]
-            win.destroy()
-            open_booking(preselect_doctor=doc_username)
-        tk.Button(win, text="📅 Записатись до обраного лікаря", bg="#007BFF", fg="white",
-                  font=("Segoe UI", 11, "bold"), relief="flat", command=book_selected).pack(pady=12)
-
-def open_search_results_patients(rows):
-    win = tk.Toplevel(root)
-    win.title("Результати пошуку — Пацієнти")
-    win.geometry("800x450")
-    c = COLORS[THEME_MODE]
-    win.configure(bg=c["bg"])
-    tk.Label(win, text=f"Знайдено пацієнтів: {len(rows)}", font=("Segoe UI", 12, "bold"),
-             bg=c["bg"], fg=c["text"]).pack(pady=8)
-    cols = ("ID", "Логін", "ПІБ", "Телефон", "Дата нар.")
-    tree = ttk.Treeview(win, columns=cols, show="headings")
-    for col in cols:
-        tree.heading(col, text=col)
-    tree.column("ID", width=40)
-    tree.pack(fill="both", expand=True, padx=10, pady=5)
-    for r in rows:
-        tree.insert("", "end", values=(r[0], r[1] or "—", r[2], r[3], r[4]))
 
 cards_frame = tk.Frame(main_frame, bg="#F8F9FA")
 cards_frame.pack(pady=30)
@@ -1140,12 +1210,11 @@ cards_frame.pack(pady=30)
 def open_doctor_card(username):
     win = tk.Toplevel(root)
     win.title("Лікарі")
-    win.geometry("900x500")
+    fit_window(win, 900, 500)
     c = COLORS[THEME_MODE]
     win.configure(bg=c["bg"])
 
     viewer_role = get_user_role(curr_user) if curr_user else None
-    # Пацієнти бачать Телефон замість Логін
     if viewer_role in ("admin", "doctor"):
         cols = ("ID", "Логін", "ПІБ", "Спеціальність", "Телефон", "Статус")
     else:
@@ -1188,77 +1257,7 @@ def open_doctor_card(username):
                   command=lambda doc=row[0]: (win.destroy(), open_booking(preselect_doctor=username))).pack(side="right", padx=15)
 
 
-def open_patients_window_and_select(username):
-    """Відкриває вікно пацієнтів і виділяє конкретного по username."""
-    win = tk.Toplevel(root)
-    win.title("Пацієнти")
-    win.geometry("900x600")
 
-    cols = ("ID", "Логін", "Прізвище та Ім'я", "Телефон", "Дата народження")
-    tree = ttk.Treeview(win, columns=cols, show="headings")
-    for col in cols:
-        tree.heading(col, text=col)
-        if col == "ID": tree.column(col, width=40)
-    tree.pack(fill="both", expand=True, padx=10, pady=10)
-
-    def refresh(search_text=""):
-        for i in tree.get_children():
-            tree.delete(i)
-        for row in fetch_patient_rows(search_text):
-            r = (row[0], row[1] if row[1] else "Немає акаунта", row[2], row[3], row[4])
-            iid = tree.insert("", "end", values=r)
-            # Виділення знайденого пацієнта
-            if row[1] == username:
-                tree.selection_set(iid)
-                tree.see(iid)
-
-    refresh()
-
-    search_frame = tk.Frame(win)
-    search_frame.pack(pady=5)
-    tk.Label(search_frame, text="Пошук:").pack(side="left")
-    search_entry = tk.Entry(search_frame, width=20)
-    search_entry.pack(side="left", padx=10)
-    tk.Button(search_frame, text="Знайти", command=lambda: refresh(f"%{search_entry.get()}%"), bg="#007BFF", fg="white").pack(side="left")
-    tk.Button(search_frame, text="Скинути", command=lambda: (search_entry.delete(0, tk.END), refresh("")), bg="gray", fg="white").pack(side="left", padx=5)
-
-    btn_frame = tk.Frame(win)
-    btn_frame.pack(pady=10)
-
-    def delete_pat():
-        item_id = tree.selection()[0] if tree.selection() else tree.focus()
-        if not item_id: return messagebox.showwarning("Увага", "Виберіть пацієнта!", parent=win)
-        pat_id = tree.item(item_id)['values'][0]
-        if messagebox.askyesno("Видалення", "Точно видалити?"):
-            cur.execute("DELETE FROM Patients WHERE patient_id=?", (pat_id,))
-            conn.commit()
-            refresh()
-
-    def edit_pat():
-        item_id = tree.selection()[0] if tree.selection() else tree.focus()
-        if not item_id: return messagebox.showwarning("Увага", "Виберіть пацієнта!", parent=win)
-        row_data = tree.item(item_id)['values']
-        pat_id, old_phone = row_data[0], row_data[3]
-        edit_win = tk.Toplevel(win)
-        edit_win.title("Редагування")
-        edit_win.geometry("300x150")
-        tk.Label(edit_win, text="Новий телефон:").pack(pady=10)
-        ent_phone = tk.Entry(edit_win)
-        ent_phone.insert(0, old_phone)
-        ent_phone.pack()
-        def save_edit():
-            try:
-                update_patient_phone(pat_id, ent_phone.get())
-            except ValueError as e:
-                messagebox.showerror("Помилка", str(e), parent=edit_win)
-                return
-            refresh()
-            edit_win.destroy()
-        tk.Button(edit_win, text="Зберегти", command=save_edit, bg="#28a745", fg="white").pack(pady=15)
-
-    tk.Button(btn_frame, text="➕ Додати", command=register_process, bg="#007BFF", fg="white").pack(side="left", padx=10)
-    tk.Button(btn_frame, text="✏️ Редагувати номер", command=edit_pat, bg="#ffc107", fg="black").pack(side="left", padx=10)
-    tk.Button(btn_frame, text="❌ Видалити", command=delete_pat, bg="#dc3545", fg="white").pack(side="left", padx=10)
 
 def open_patients_window():
     open_single_window("patients", _build_patients_window)
@@ -1273,7 +1272,7 @@ def _build_patients_window(initial_search=""):
     win.geometry("900x600")
     win.configure(bg=c["bg"])
 
-    # Таблиця
+    # Таблиця пацієнтів — плоский список без групування
     cols = ("ID", "Логін", "Прізвище та Ім'я", "Телефон", "Дата народження", "Сімейний лікар")
     tree = ttk.Treeview(win, columns=cols, show="headings")
     for col in cols:
@@ -1287,17 +1286,22 @@ def _build_patients_window(initial_search=""):
     tree.pack(fill="both", expand=True, padx=10, pady=(10, 0))
 
     def refresh(search_text="", highlight_name=""):
+        """Перезаповнює таблицю плоским списком пацієнтів."""
         for i in tree.get_children():
             tree.delete(i)
         rows = fetch_patient_rows(search_text)
+
         first_match = None
         for row in rows:
             fam_doc = row[5] if len(row) > 5 else "—"
-            r = (row[0], row[1] if row[1] else "Немає акаунта", row[2], row[3], row[4], fam_doc or "—")
+            r = (row[0], row[1] if row[1] else "Немає акаунта",
+                 row[2], row[3], row[4], fam_doc or "—")
             iid = tree.insert("", "end", values=r)
             if highlight_name and first_match is None:
-                if highlight_name.lower() in str(row[2]).lower() or highlight_name.lower() in str(row[1] or "").lower():
+                if highlight_name.lower() in str(row[2]).lower() or \
+                   highlight_name.lower() in str(row[1] or "").lower():
                     first_match = iid
+
         if first_match:
             tree.selection_set(first_match)
             tree.see(first_match)
@@ -1307,7 +1311,7 @@ def _build_patients_window(initial_search=""):
     else:
         refresh()
 
-    # ── Пошук (знизу) ──
+    # Пошук
     search_frame = tk.Frame(win, bg=c["bg"])
     search_frame.pack(pady=6)
 
@@ -1326,7 +1330,6 @@ def _build_patients_window(initial_search=""):
         raw = search_entry.get().strip()
         if raw:
             q = f"%{raw}%"
-            # Якщо це число — шукаємо по ID теж
             if raw.isdigit():
                 cur.execute("""
                     SELECT p.patient_id, u.username,
@@ -1366,14 +1369,18 @@ def _build_patients_window(initial_search=""):
               bg="#6c757d", fg="white", font=("Segoe UI", 10),
               relief="flat", cursor="hand2", padx=8).pack(side="left", padx=3)
 
-    # ── Кнопки керування ──
+    # Кнопки керування
     btn_frame = tk.Frame(win, bg=c["bg"])
     btn_frame.pack(pady=8)
 
     def delete_pat():
         item_id = tree.selection()[0] if tree.selection() else tree.focus()
         if not item_id: return messagebox.showwarning("Увага", "Виберіть пацієнта!", parent=win)
-        pat_id = tree.item(item_id)['values'][0]
+        vals = tree.item(item_id)['values']
+        # Пропускаємо рядки-заголовки груп (у них немає ID)
+        if not vals or vals[0] == "":
+            return messagebox.showwarning("Увага", "Виберіть конкретного пацієнта, а не групу!", parent=win)
+        pat_id = vals[0]
         if messagebox.askyesno("Видалення", "Точно видалити пацієнта?", parent=win):
             cur.execute("DELETE FROM Patients WHERE patient_id=?", (pat_id,))
             conn.commit()
@@ -1383,6 +1390,8 @@ def _build_patients_window(initial_search=""):
         item_id = tree.selection()[0] if tree.selection() else tree.focus()
         if not item_id: return messagebox.showwarning("Увага", "Виберіть пацієнта!", parent=win)
         row_data = tree.item(item_id)['values']
+        if not row_data or row_data[0] == "":
+            return messagebox.showwarning("Увага", "Виберіть конкретного пацієнта, а не групу!", parent=win)
         pat_id, old_phone = row_data[0], row_data[3]
         edit_win = tk.Toplevel(win)
         edit_win.title("Редагування телефону")
@@ -1417,6 +1426,8 @@ def _build_patients_window(initial_search=""):
         item_id = tree.selection()[0] if tree.selection() else tree.focus()
         if not item_id: return messagebox.showwarning("Увага", "Виберіть пацієнта!", parent=win)
         row_data = tree.item(item_id)['values']
+        if not row_data or row_data[0] == "":
+            return messagebox.showwarning("Увага", "Виберіть конкретного пацієнта, а не групу!", parent=win)
         pat_username = row_data[1]
         if pat_username == "Немає акаунта":
             messagebox.showwarning("Увага", "Пацієнт не має облікового запису!", parent=win)
@@ -1446,7 +1457,7 @@ def _build_patients_window(initial_search=""):
             return
         fd_win = tk.Toplevel(win)
         fd_win.title("Призначити сімейного лікаря")
-        fd_win.geometry("380x200")
+        fit_window(fd_win, 380, 200)
         fd_win.configure(bg=c["panel"])
         tk.Label(fd_win, text=f"Пацієнт: {row_data[2]}", bg=c["panel"], fg=c["text"],
                  font=("Segoe UI", 10, "bold")).pack(pady=(12, 4))
@@ -1482,7 +1493,7 @@ def _build_patients_window(initial_search=""):
             """Масове створення акаунтів через текстовий список"""
             bulk_win = tk.Toplevel(win)
             bulk_win.title("Масове створення акаунтів")
-            bulk_win.geometry("600x560")
+            fit_window(bulk_win, 600, 560)
             bulk_win.configure(bg=c["panel"])
             tk.Label(bulk_win, text="📋 Масове створення акаунтів", font=("Segoe UI", 13, "bold"),
                      bg=c["panel"], fg=c["text"]).pack(pady=(12, 4))
@@ -1544,7 +1555,7 @@ def _build_patients_window(initial_search=""):
                         dob_clean = normalize_patient_dob(dob_str)
                     except Exception:
                         errors.append(f"Рядок {i}: неправильна дата"); continue
-                    # Обмеження кількості
+                    # Обмеження кількості пацієнтів
                     chosen_role = role_bk.get()
                     if chosen_role == "patient":
                         cur.execute("SELECT COUNT(*) FROM Patients")
@@ -1613,11 +1624,10 @@ def _build_doctors_window(initial_search=""):
     if initial_search:
         search_entry.insert(0, initial_search)
 
-    # ── Кнопки керування знизу ──
+    # Кнопки керування вкладки лікарі
     btn_frame = tk.Frame(win, bg=c["bg"])
     btn_frame.pack(side="bottom", pady=8)
 
-    # Таблиця — займає решту простору (між пошуком та кнопками)
     cols = ("ID", "Логін", "ПІБ", "Спеціальність", "Телефон", "Статус")
     tree = ttk.Treeview(win, columns=cols, show="headings")
     for c_name in cols:
@@ -1630,24 +1640,38 @@ def _build_doctors_window(initial_search=""):
         else: tree.column(c_name, width=100)
     tree.pack(fill="both", expand=True, padx=10, pady=(0, 0))
 
+    # Теги для виділення завідуючого
+    tree.tag_configure("head_doctor", background="#fff3cd", foreground="#856404",
+                       font=("Segoe UI", 10, "bold"))
+
     def refresh(search_text="", highlight_name=""):
         for i in tree.get_children(): tree.delete(i)
         if not search_text:
             cur.execute("""SELECT user_id, username, full_name, specialization, phone, role
                            FROM Users WHERE role IN ('doctor','pending_doctor')
-                           ORDER BY full_name""")
+                           ORDER BY
+                             CASE WHEN specialization='Завідуючий' THEN 0 ELSE 1 END,
+                             full_name""")
         else:
             cur.execute("""SELECT user_id, username, full_name, specialization, phone, role
                            FROM Users WHERE role IN ('doctor','pending_doctor')
                            AND (full_name LIKE ? OR phone LIKE ? OR specialization LIKE ?
                                 OR username LIKE ?)
-                           ORDER BY full_name""",
+                           ORDER BY
+                             CASE WHEN specialization='Завідуючий' THEN 0 ELSE 1 END,
+                             full_name""",
                         (search_text, search_text, search_text, search_text))
         first_match = None
         for row in cur.fetchall():
             status = "⏳ Очікує" if row[5] == 'pending_doctor' else "✅ Активний"
             spec = row[3] if row[3] else "Не вказано"
-            iid = tree.insert("", "end", values=(row[0], row[1], row[2], spec, row[4], status))
+            is_head = (row[3] == "Завідуючий")
+            display_spec = "👑 Завідуючий (Головний)" if is_head else spec
+            display_status = "👑 Головний" if is_head else status
+            tag = ("head_doctor",) if is_head else ()
+            iid = tree.insert("", "end", values=(row[0], row[1], row[2],
+                                                  display_spec, row[4], display_status),
+                              tags=tag)
             if highlight_name and first_match is None:
                 if highlight_name.lower() in str(row[2] or "").lower() \
                    or highlight_name.lower() in str(row[1] or "").lower():
@@ -1665,7 +1689,7 @@ def _build_doctors_window(initial_search=""):
     def search_data():
         raw = search_entry.get().strip()
         if raw and raw.isdigit():
-            # Search by user_id
+            # Пошук по user_id
             for i in tree.get_children(): tree.delete(i)
             cur.execute("""SELECT user_id, username, full_name, specialization, phone, role
                            FROM Users WHERE role IN ('doctor','pending_doctor')
@@ -1691,21 +1715,8 @@ def _build_doctors_window(initial_search=""):
     def action(act_type):
         item_id = tree.selection()[0] if tree.selection() else tree.focus()
         if not item_id: return messagebox.showwarning("Увага", "Виберіть рядок!", parent=win)
-        user = tree.item(item_id)['values'][1]  # index 1 = Логін (username)
+        user = tree.item(item_id)['values'][1]  # індекс 1 = Логін (username)
         if act_type == "approve":
-            cur.execute("SELECT COUNT(*) FROM Users WHERE role='doctor'")
-            total_docs = cur.fetchone()[0]
-            if total_docs >= MAX_TOTAL_DOCTORS:
-                messagebox.showerror("Ліміт", f"Досягнуто максимум лікарів ({MAX_TOTAL_DOCTORS})!", parent=win)
-                return
-            cur.execute("SELECT specialization FROM Users WHERE username=?", (user,))
-            spec_row = cur.fetchone()
-            if spec_row and spec_row[0]:
-                cur.execute("SELECT COUNT(*) FROM Users WHERE role='doctor' AND specialization=?", (spec_row[0],))
-                spec_count = cur.fetchone()[0]
-                if spec_count >= MAX_DOCTORS_PER_SPECIALIZATION:
-                    messagebox.showerror("Ліміт", f"Вже є {MAX_DOCTORS_PER_SPECIALIZATION} лікарів зі спеціальністю «{spec_row[0]}»!\nМаксимум {MAX_DOCTORS_PER_SPECIALIZATION} лікарів однієї спеціалізації.", parent=win)
-                    return
             cur.execute("UPDATE Users SET role='doctor' WHERE username=?", (user,))
         elif act_type == "delete" and messagebox.askyesno("Видалення", "Видалити лікаря?", parent=win):
             cur.execute("DELETE FROM Users WHERE username=?", (user,))
@@ -1720,24 +1731,120 @@ def _build_doctors_window(initial_search=""):
         username = row_data[1]
         old_name = row_data[2]
         old_spec = row_data[3]
+
         edit_win = tk.Toplevel(win)
         edit_win.title("Спеціальність")
-        edit_win.geometry("300x200")
+        fit_window(edit_win, 360, 280)
         edit_win.configure(bg=c["panel"])
-        tk.Label(edit_win, text=f"Лікар: {old_name}", bg=c["panel"], fg=c["text"]).pack(pady=10)
-        professions = ["Терапевт", "Педіатр", "Дерматолог", "Окуліст", "Хірург",
-                       "Стоматолог", "Кардіолог", "Невролог", "ЛОР"]
-        combo_spec = ttk.Combobox(edit_win, values=professions, width=30)
-        combo_spec.set(old_spec if old_spec != "Не вказано" else "Терапевт")
-        combo_spec.pack()
+        edit_win.resizable(False, False)
+
+        tk.Label(edit_win, text=f"Лікар: {old_name}", bg=c["panel"], fg=c["text"],
+                 font=("Segoe UI", 10, "bold")).pack(pady=(12, 4))
+
+        # Список спеціальностей зберігаємо в змінній щоб можна було додавати/видаляти
+        _DB_SPEC_KEY = "__specializations__"
+        _default_specs = ["Терапевт", "Педіатр", "Дерматолог", "Окуліст", "Хірург",
+                          "Стоматолог", "Кардіолог", "Невролог", "ЛОР", "Завідуючий"]
+        # Завантаження зі службового рядка БД (якщо є)
+        cur.execute("SELECT specialization FROM Users WHERE username=?", (_DB_SPEC_KEY,))
+        spec_row2 = cur.fetchone()
+        if spec_row2 and spec_row2[0]:
+            professions = [s for s in spec_row2[0].split("||") if s]
+        else:
+            professions = list(_default_specs)
+
+        spec_var = tk.StringVar(value=old_spec if old_spec and old_spec != "Не вказано" else professions[0])
+        combo_spec = ttk.Combobox(edit_win, textvariable=spec_var,
+                                   values=professions, width=28,
+                                   state="readonly", font=("Segoe UI", 11))
+        combo_spec.pack(pady=6, padx=20)
+
+        # Кнопки керування списком
+        mgr_frame = tk.Frame(edit_win, bg=c["panel"])
+        mgr_frame.pack(pady=(0, 6))
+
+        def add_spec():
+            add_w = tk.Toplevel(edit_win)
+            add_w.title("Нова спеціальність")
+            fit_window(add_w, 280, 120)
+            add_w.configure(bg=c["panel"])
+            add_w.resizable(False, False)
+            tk.Label(add_w, text="Назва спеціальності:", bg=c["panel"], fg=c["text"]).pack(pady=(10,2))
+            ent_s = tk.Entry(add_w, width=28, font=("Segoe UI", 10))
+            ent_s.pack(pady=4)
+            ent_s.focus()
+            def do_add():
+                nm = ent_s.get().strip()
+                if not nm:
+                    messagebox.showwarning("Увага", "Введіть назву!", parent=add_w)
+                    return
+                if nm in professions:
+                    messagebox.showwarning("Увага", f"«{nm}» вже є!", parent=add_w)
+                    return
+                professions.append(nm)
+                _save_specs(professions)
+                combo_spec.configure(values=professions)
+                spec_var.set(nm)
+                add_w.destroy()
+            tk.Button(add_w, text="➕ Додати", bg="#28a745", fg="white",
+                      relief="flat", command=do_add).pack(pady=6)
+            add_w.bind("<Return>", lambda e: do_add())
+
+        def del_spec():
+            sel = spec_var.get()
+            if sel in _default_specs[:9]:
+                messagebox.showwarning("Захист", f"Базову спеціальність «{sel}» не можна видалити!", parent=edit_win)
+                return
+            if not messagebox.askyesno("Видалення", f"Видалити спеціальність «{sel}»?", parent=edit_win):
+                return
+            professions.remove(sel)
+            _save_specs(professions)
+            combo_spec.configure(values=professions)
+            spec_var.set(professions[0] if professions else "")
+
+        def _save_specs(specs):
+            """Зберігаємо список у службовий рядок Users."""
+            cur.execute("SELECT username FROM Users WHERE username=?", (_DB_SPEC_KEY,))
+            if cur.fetchone():
+                cur.execute("UPDATE Users SET specialization=? WHERE username=?",
+                            ("||".join(specs), _DB_SPEC_KEY))
+            else:
+                cur.execute("INSERT INTO Users (username, password_hash, role, specialization) VALUES (?,?,?,?)",
+                            (_DB_SPEC_KEY, "", "patient", "||".join(specs)))
+            conn.commit()
+
+        tk.Button(mgr_frame, text="➕ Додати спеціальність", bg="#17a2b8", fg="white",
+                  relief="flat", font=("Segoe UI", 9), cursor="hand2",
+                  command=add_spec).pack(side="left", padx=(0, 6))
+        tk.Button(mgr_frame, text="🗑️ Видалити", bg="#dc3545", fg="white",
+                  relief="flat", font=("Segoe UI", 9), cursor="hand2",
+                  command=del_spec).pack(side="left")
+
+        sep = tk.Frame(edit_win, bg="#dee2e6", height=1)
+        sep.pack(fill="x", padx=20, pady=(4, 8))
+
         def save_doc():
-            cur.execute("UPDATE Users SET specialization=? WHERE username=?",
-                        (combo_spec.get(), username))
+            chosen_spec = spec_var.get()
+            # Якщо вибрано "Завідуючий" то даю роль admin
+            if chosen_spec == "Завідуючий":
+                cur.execute("UPDATE Users SET specialization=?, role='admin' WHERE username=?",
+                            (chosen_spec, username))
+            else:
+                cur.execute("SELECT role FROM Users WHERE username=?", (username,))
+                cur_role = cur.fetchone()
+                if cur_role and cur_role[0] == "admin" and username != DEFAULT_ADMIN_USERNAME:
+                    cur.execute("UPDATE Users SET specialization=?, role='doctor' WHERE username=?",
+                                (chosen_spec, username))
+                else:
+                    cur.execute("UPDATE Users SET specialization=? WHERE username=?",
+                                (chosen_spec, username))
             conn.commit()
             refresh()
             edit_win.destroy()
+
         tk.Button(edit_win, text="💾 Зберегти", command=save_doc,
-                  bg="#28a745", fg="white", relief="flat").pack(pady=20)
+                  bg="#28a745", fg="white", relief="flat",
+                  font=("Segoe UI", 11, "bold"), width=16).pack(pady=8)
 
     tk.Button(btn_frame, text="➕ Додати", command=register_process,
               bg="#007BFF", fg="white", font=("Segoe UI", 10),
@@ -1758,7 +1865,7 @@ def _build_doctors_window(initial_search=""):
         def bulk_create_doctors():
             bulk_win = tk.Toplevel(win)
             bulk_win.title("Масове створення лікарів")
-            bulk_win.geometry("620x520")
+            fit_window(bulk_win, 620, 520)
             bulk_win.configure(bg=c["panel"])
             tk.Label(bulk_win, text="👨‍⚕️ Масове створення лікарів", font=("Segoe UI", 13, "bold"),
                      bg=c["panel"], fg=c["text"]).pack(pady=(12, 4))
@@ -1828,7 +1935,7 @@ def open_audit_window():
 def _build_audit_window():
     win = tk.Toplevel(root)
     win.title("Аудит")
-    win.geometry("980x560")
+    fit_window(win, 980, 560)
     c = COLORS[THEME_MODE]
     win.configure(bg=c["bg"])
 
@@ -1944,88 +2051,109 @@ def open_services_window():
     open_single_window("services", _build_services_window)
 
 def _load_services_from_db():
-    """Завантажити послуги з таблиці Procedures. Якщо порожня — повернути дефолтні."""
-    cur.execute("SELECT proc_id, name, cost FROM Procedures ORDER BY proc_id")
+    """Завантажує послуги з таблиці Procedures.
+    Формат поля name: "категорія||назва||per_hour(0/1)".
+    Повертає список [(category, [(name, price_str, owner, per_hour), ...]), ...]."""
+    cur.execute("SELECT proc_id, name, cost, owner_username FROM Procedures ORDER BY proc_id")
     rows = cur.fetchall()
     if not rows:
-        return None  
+        return None
 
-    # Категорії визначаємо за назвою (зберігаємо у форматі "Категорія||Назва" в полі name)
     cat_dict = {}
     for row in rows:
         full_name = row[1] or ""
-        if "||" in full_name:
-            cat, name = full_name.split("||", 1)
+        parts = full_name.split("||")
+        if len(parts) >= 3:
+            cat, name, per_hour_flag = parts[0], parts[1], parts[2]
+            per_hour = (per_hour_flag == "1")
+        elif len(parts) == 2:
+            cat, name = parts[0], parts[1]
+            per_hour = False
         else:
             cat, name = "🩺 Консультації", full_name
+            per_hour = False
         cost = row[2]
         price_str = "Безкоштовно" if cost == 0 else f"{int(cost)} грн"
+        owner = row[3]
         if cat not in cat_dict:
             cat_dict[cat] = []
-        cat_dict[cat].append((name, price_str))
+        cat_dict[cat].append((name, price_str, owner, per_hour))
     return [(cat, items) for cat, items in cat_dict.items()]
 
+
 def _save_services_to_db():
-    """Зберегти поточний SERVICES у таблицю Procedures."""
+    """Повністю перезаписує Procedures поточним станом SERVICES.
+    Викликається при будь-якій зміні списку послуг."""
     cur.execute("DELETE FROM Procedures")
     for category, items in SERVICES:
-        for name, price_str in items:
+        for item in items:
+            if len(item) == 4:
+                name, price_str, owner, per_hour = item
+            elif len(item) == 3:
+                name, price_str, owner = item
+                per_hour = False
+            else:
+                name, price_str = item
+                owner = None
+                per_hour = False
             digits = "".join(ch for ch in price_str if ch.isdigit())
             cost = float(digits) if digits else 0.0
-            cur.execute("INSERT INTO Procedures (name, cost) VALUES (?, ?)",
-                        (f"{category}||{name}", cost))
+            ph_flag = "1" if per_hour else "0"
+            cur.execute(
+                "INSERT INTO Procedures (name, cost, owner_username) VALUES (?, ?, ?)",
+                (f"{category}||{name}||{ph_flag}", cost, owner))
     conn.commit()
 
 # Дефолтні послуги — використовуються якщо БД порожня
 _DEFAULT_SERVICES = [
     ("🩺 Консультації (загальні)", [
-        ("Первинний огляд лікаря", "150 грн"),
-        ("Повторна консультація", "100 грн"),
-        ("Діагностика симптомів", "180 грн"),
-        ("Ведення хронічних хвороб", "200 грн"),
+        ("Первинний огляд лікаря", "150 грн", None),
+        ("Повторна консультація", "100 грн", None),
+        ("Діагностика симптомів", "180 грн", None),
+        ("Ведення хронічних хвороб", "200 грн", None),
     ]),
     ("👁️ Окуліст", [
-        ("Огляд органів зору", "200 грн"),
-        ("Вимірювання внутрішньоочного тиску", "120 грн"),
-        ("Корекція зору (підбір лінз/окулярів)", "180 грн"),
-        ("Лікування захворювань рогівки", "300 грн"),
-        ("Огляд очного дна", "250 грн"),
+        ("Огляд органів зору", "200 грн", None),
+        ("Вимірювання внутрішньоочного тиску", "120 грн", None),
+        ("Корекція зору (підбір лінз/окулярів)", "180 грн", None),
+        ("Лікування захворювань рогівки", "300 грн", None),
+        ("Огляд очного дна", "250 грн", None),
     ]),
     ("🫀 Кардіолог", [
-        ("ЕКГ (електрокардіографія)", "200 грн"),
-        ("Консультація кардіолога", "280 грн"),
-        ("Добовий моніторинг артеріального тиску", "350 грн"),
-        ("Ехокардіографія (УЗД серця)", "500 грн"),
+        ("ЕКГ (електрокардіографія)", "200 грн", None),
+        ("Консультація кардіолога", "280 грн", None),
+        ("Добовий моніторинг артеріального тиску", "350 грн", None),
+        ("Ехокардіографія (УЗД серця)", "500 грн", None),
     ]),
     ("🦴 Хірург", [
-        ("Хірургічна консультація", "250 грн"),
-        ("Перев'язка рани", "80 грн"),
-        ("Видалення новоутворень (малі)", "600 грн"),
-        ("Зняття швів", "60 грн"),
+        ("Хірургічна консультація", "250 грн", None),
+        ("Перев'язка рани", "80 грн", None),
+        ("Видалення новоутворень (малі)", "600 грн", None),
+        ("Зняття швів", "60 грн", None),
     ]),
     ("🧠 Невролог", [
-        ("Консультація невролога", "260 грн"),
-        ("Рефлексотерапія", "320 грн"),
-        ("Електроенцефалографія (ЕЕГ)", "400 грн"),
+        ("Консультація невролога", "260 грн", None),
+        ("Рефлексотерапія", "320 грн", None),
+        ("Електроенцефалографія (ЕЕГ)", "400 грн", None),
     ]),
     ("🦷 Стоматолог", [
-        ("Огляд та консультація", "100 грн"),
-        ("Лікування карієсу", "700 грн"),
-        ("Видалення зуба", "500 грн"),
-        ("Чищення зубів (ультразвук)", "600 грн"),
+        ("Огляд та консультація", "100 грн", None),
+        ("Лікування карієсу", "700 грн", None),
+        ("Видалення зуба", "500 грн", None),
+        ("Чищення зубів (ультразвук)", "600 грн", None),
     ]),
     ("🧪 Аналізи та діагностика", [
-        ("Загальний аналіз крові", "120 грн"),
-        ("Загальний аналіз сечі", "90 грн"),
-        ("Рівень цукру в крові (глюкоза)", "80 грн"),
-        ("Біохімічний аналіз крові", "260 грн"),
-        ("Аналіз на холестерин", "130 грн"),
-        ("Пікфлоуметрія (функція легень)", "110 грн"),
+        ("Загальний аналіз крові", "120 грн", None),
+        ("Загальний аналіз сечі", "90 грн", None),
+        ("Рівень цукру в крові (глюкоза)", "80 грн", None),
+        ("Біохімічний аналіз крові", "260 грн", None),
+        ("Аналіз на холестерин", "130 грн", None),
+        ("Пікфлоуметрія (функція легень)", "110 грн", None),
     ]),
     ("💉 Процедури", [
-        ("Внутрішньом'язова ін'єкція", "60 грн"),
-        ("Внутрішньовенна крапельниця", "180 грн"),
-        ("Вимірювання артеріального тиску", "Безкоштовно"),
+        ("Внутрішньом'язова ін'єкція", "60 грн", None),
+        ("Внутрішньовенна крапельниця", "180 грн", None),
+        ("Вимірювання артеріального тиску", "Безкоштовно", None),
     ]),
 ]
 
@@ -2040,256 +2168,352 @@ if _loaded is None:
 def _build_services_window():
     win = tk.Toplevel(root)
     win.title("Послуги клініки GoodLife")
-    win.geometry("700x600")
+    fit_window(win, 780, 640)
+    win.minsize(700, 450)
     c = COLORS[THEME_MODE]
     win.configure(bg=c["bg"])
 
-    tk.Label(win, text="💊 Послуги клініки GoodLife", font=("Segoe UI", 15, "bold"),
-             bg=c["bg"], fg="#007BFF").pack(pady=(18, 5))
-    tk.Label(win, text="Ми дбаємо про ваше здоров'я — якісно та доступно",
-             font=("Segoe UI", 10), bg=c["bg"], fg=c["text"]).pack(pady=(0, 14))
-
-    # Перевіряємо роль для показу кнопок редагування
     user_role = get_user_role(curr_user) if curr_user else None
     can_edit = user_role in ("admin", "doctor")
+
+    hdr = tk.Frame(win, bg=c["bg"])
+    hdr.pack(fill="x", padx=18, pady=(14, 0))
+    tk.Label(hdr, text="💊 Послуги клініки GoodLife", font=("Segoe UI", 15, "bold"),
+             bg=c["bg"], fg="#007BFF").pack(side="left")
+
+    if can_edit:
+        ctrl_frame = tk.Frame(win, bg=c["bg"])
+        ctrl_frame.pack(fill="x", padx=18, pady=(6, 2))
+        tk.Label(ctrl_frame, text="Керування категоріями:", font=("Segoe UI", 9),
+                 bg=c["bg"], fg="#6c757d").pack(side="left", padx=(0, 8))
+
+        def add_category():
+            ac_win = tk.Toplevel(win)
+            ac_win.title("Нова категорія")
+            fit_window(ac_win, 340, 160)
+            ac_win.configure(bg=c["panel"])
+            ac_win.resizable(False, False)
+            tk.Label(ac_win, text="Назва нової категорії (можна додати emoji):",
+                     bg=c["panel"], fg=c["text"], font=("Segoe UI", 9)).pack(pady=(14, 4))
+            ent_cat = tk.Entry(ac_win, width=36, font=("Segoe UI", 10),
+                               highlightthickness=1, highlightbackground="#007BFF", relief="flat")
+            ent_cat.pack(padx=10, pady=4)
+            ent_cat.focus()
+            def do_add_cat():
+                nm = ent_cat.get().strip()
+                if not nm:
+                    messagebox.showwarning("Увага", "Введіть назву!", parent=ac_win)
+                    return
+                if any(cat == nm for cat, _ in SERVICES):
+                    messagebox.showwarning("Увага", f"Категорія «{nm}» вже існує!", parent=ac_win)
+                    return
+                SERVICES.append((nm, []))
+                ac_win.destroy()
+                rebuild_services()
+            tk.Button(ac_win, text="➕ Створити", bg="#007BFF", fg="white",
+                      relief="flat", command=do_add_cat).pack(pady=10)
+            ac_win.bind("<Return>", lambda e: do_add_cat())
+
+        tk.Button(ctrl_frame, text="➕ Додати категорію", font=("Segoe UI", 9),
+                  bg="#17a2b8", fg="white", relief="flat", cursor="hand2",
+                  command=add_category).pack(side="left", padx=(0, 8))
+
+        def delete_selected_category():
+            open_cats = [ci for ci, st in collapsed_state.items() if not st]
+            if len(open_cats) == 0:
+                messagebox.showinfo("Підказка",
+                    "Розгорніть категорію яку хочете видалити.", parent=win)
+                return
+            if len(open_cats) > 1:
+                messagebox.showinfo("Підказка",
+                    "Розгорніть лише одну категорію для видалення.", parent=win)
+                return
+            ci = open_cats[0]
+            cat_name = SERVICES[ci][0]
+            cat_items = SERVICES[ci][1]
+            if user_role != "admin":
+                foreign = [it for it in cat_items if len(it) > 2 and it[2] and it[2] != curr_user]
+                if foreign:
+                    messagebox.showwarning("Немає доступу",
+                        f"У категорії «{cat_name}» є послуги інших лікарів.", parent=win)
+                    return
+            if not messagebox.askyesno("Видалення",
+                    f"Видалити «{cat_name}» і всі її послуги ({len(cat_items)} шт.)?",
+                    parent=win):
+                return
+            collapsed_state.pop(ci, None)
+            new_st = {}
+            for old_ci, v in list(collapsed_state.items()):
+                new_ci = old_ci if old_ci < ci else old_ci - 1
+                new_st[new_ci] = v
+            collapsed_state.clear()
+            collapsed_state.update(new_st)
+            SERVICES.pop(ci)
+            rebuild_services()
+
+        tk.Button(ctrl_frame, text="🗑️ Видалити відкриту", font=("Segoe UI", 9),
+                  bg="#dc3545", fg="white", relief="flat", cursor="hand2",
+                  command=delete_selected_category).pack(side="left")
+
+    tk.Label(win, text="Ми дбаємо про ваше здоров'я — якісно та доступно",
+             font=("Segoe UI", 10), bg=c["bg"], fg="#6c757d").pack(pady=(2, 10))
 
     canvas = tk.Canvas(win, bg=c["bg"], highlightthickness=0)
     scrollbar = ttk.Scrollbar(win, orient="vertical", command=canvas.yview)
     scroll_frame = tk.Frame(canvas, bg=c["bg"])
-
     scroll_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
     canvas.create_window((0, 0), window=scroll_frame, anchor="nw")
     canvas.configure(yscrollcommand=scrollbar.set)
-
-    canvas.pack(side="left", fill="both", expand=True, padx=10)
+    canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
-    # Зберігаємо всі послуги у списку для редагування
-    service_entries = []  # [(category_idx, item_idx, name_label, price_label)]
+    def _mw(event): canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+    canvas.bind_all("<MouseWheel>", _mw)
+    win.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>") if e.widget is win else None)
+
+    collapsed_state = {i: True for i in range(len(SERVICES))}
+
+    def _can_edit_item(owner):
+        if user_role == "admin": return True
+        if user_role == "doctor" and owner == curr_user: return True
+        return False
 
     def rebuild_services():
         _save_services_to_db()
-        for widget in scroll_frame.winfo_children():
-            widget.destroy()
-        service_entries.clear()
+        for w2 in scroll_frame.winfo_children():
+            w2.destroy()
 
         for cat_idx, (category, items) in enumerate(SERVICES):
+            is_collapsed = collapsed_state.get(cat_idx, True)
             cat_frame = tk.Frame(scroll_frame, bg=c["panel"], relief="solid", bd=1)
-            cat_frame.pack(fill="x", padx=10, pady=8)
+            cat_frame.pack(fill="x", padx=10, pady=4)
 
-            cat_header = tk.Frame(cat_frame, bg=c["panel"])
-            cat_header.pack(fill="x", padx=14, pady=(10, 4))
+            cat_header = tk.Frame(cat_frame, bg=c["panel"], cursor="hand2")
+            cat_header.pack(fill="x", padx=10, pady=(8, 6))
 
+            arrow_lbl = tk.Label(cat_header,
+                                  text="▶" if is_collapsed else "▼",
+                                  font=("Segoe UI", 10), bg=c["panel"], fg="#007BFF", cursor="hand2")
+            arrow_lbl.pack(side="left", padx=(0, 6))
             tk.Label(cat_header, text=category, font=("Segoe UI", 12, "bold"),
-                     bg=c["panel"], fg="#007BFF", anchor="w").pack(side="left")
+                     bg=c["panel"], fg="#007BFF", anchor="w", cursor="hand2").pack(side="left", fill="x", expand=True)
+            tk.Label(cat_header, text=f"({len(items)} посл.)",
+                     font=("Segoe UI", 9), bg=c["panel"], fg="#6c757d").pack(side="left", padx=(4,0))
+
+            body_frame = tk.Frame(cat_frame, bg=c["panel"])
+            if not is_collapsed:
+                body_frame.pack(fill="x", padx=10, pady=(0, 8))
+
+            def toggle(ci=cat_idx, bf=body_frame, al=arrow_lbl):
+                new_s = not collapsed_state.get(ci, True)
+                collapsed_state[ci] = new_s
+                if new_s:
+                    bf.pack_forget()
+                    al.config(text="▶")
+                else:
+                    bf.pack(fill="x", padx=10, pady=(0, 8))
+                    al.config(text="▼")
+                canvas.configure(scrollregion=canvas.bbox("all"))
+
+            for w3 in cat_header.winfo_children():
+                w3.bind("<Button-1>", lambda e, t=toggle: t())
+            cat_header.bind("<Button-1>", lambda e, t=toggle: t())
 
             if can_edit:
                 def add_service(ci=cat_idx):
                     add_win = tk.Toplevel(win)
                     add_win.title("Додати послугу")
-                    add_win.geometry("360x320")
+                    fit_window(add_win, 380, 360)
                     add_win.configure(bg=c["panel"])
                     add_win.resizable(False, False)
 
-                    tk.Label(add_win, text="Назва послуги:", bg=c["panel"], fg=c["text"]).pack(pady=(12,0))
-                    ent_name = tk.Entry(add_win, width=38, font=("Segoe UI", 10),
+                    tk.Label(add_win, text="Назва послуги:", bg=c["panel"], fg=c["text"],
+                             font=("Segoe UI", 10)).pack(pady=(14, 2))
+                    ent_name = tk.Entry(add_win, width=40, font=("Segoe UI", 10),
                                         highlightthickness=1, highlightbackground="#007BFF", relief="flat")
-                    ent_name.pack(pady=4, padx=10)
+                    ent_name.pack(pady=4, padx=14)
+                    ent_name.focus()
 
-                    # Блок підказок — список збігів з існуючих послуг
-                    suggest_frame = tk.Frame(add_win, bg=c["panel"])
-                    suggest_frame.pack(fill="x", padx=10)
-                    suggest_lbl = tk.Label(suggest_frame, text="", font=("Segoe UI", 8),
-                                           bg=c["panel"], fg="#6c757d", anchor="w", justify="left")
-                    suggest_lbl.pack(fill="x")
+                    sug_frame = tk.Frame(add_win, bg=c["panel"])
+                    sug_frame.pack(fill="x", padx=14)
+                    sug_lbl = tk.Label(sug_frame, text="", font=("Segoe UI", 8),
+                                       bg=c["panel"], fg="#6c757d", anchor="w")
+                    sug_lbl.pack(fill="x")
+                    sug_btns = []
 
-                    # Список усіх існуючих назв по всіх категоріях
-                    def get_all_service_names():
-                        names = []
-                        for _, items in SERVICES:
-                            for nm, pr in items:
-                                names.append((nm, pr))
-                        return names
-
-                    suggestion_buttons = []
-
-                    def clear_suggestions():
-                        for btn in suggestion_buttons:
-                            btn.destroy()
-                        suggestion_buttons.clear()
-                        suggest_lbl.config(text="")
-
-                    selected_existing = [None]  # [None] або [(name, price)] якщо вибрали з підказки
+                    def clear_sug():
+                        for b in sug_btns: b.destroy()
+                        sug_btns.clear()
+                        sug_lbl.config(text="")
 
                     def on_name_type(event=None):
                         typed = ent_name.get().strip().lower()
-                        clear_suggestions()
-                        selected_existing[0] = None
-                        if not typed:
-                            return
-                        matches = [(nm, pr) for nm, pr in get_all_service_names()
-                                   if typed in nm.lower()]
+                        clear_sug()
+                        if not typed: return
+                        all_n = [(it[0], it[1]) for _, si in SERVICES for it in si]
+                        matches = [(nm, pr) for nm, pr in all_n if typed in nm.lower()]
                         if matches:
-                            suggest_lbl.config(text="Вже є в базі — клікни щоб редагувати або додай нову:")
-                            for nm, pr in matches[:5]:
+                            sug_lbl.config(text="Вже є в базі:")
+                            for nm, pr in matches[:4]:
                                 def pick(n=nm, p=pr):
-                                    ent_name.delete(0, tk.END)
-                                    ent_name.insert(0, n)
-                                    digits = "".join(ch for ch in p if ch.isdigit())
-                                    ent_price.delete(0, tk.END)
-                                    ent_price.insert(0, digits)
-                                    clear_suggestions()
-                                    selected_existing[0] = (n, p)
-                                btn_s = tk.Button(suggest_frame,
-                                                  text=f"  {nm}   {pr}",
-                                                  font=("Segoe UI", 9), bg="#e8f5e9",
-                                                  fg="#155724", relief="flat", anchor="w",
-                                                  cursor="hand2", command=pick)
-                                btn_s.pack(fill="x", pady=1)
-                                suggestion_buttons.append(btn_s)
-
-                    def on_tab_complete(event):
-                        typed = ent_name.get().strip().lower()
-                        if not typed:
-                            return
-                        for nm, pr in get_all_service_names():
-                            if nm.lower().startswith(typed) and nm.lower() != typed:
-                                ent_name.delete(0, tk.END)
-                                ent_name.insert(0, nm)
-                                ent_name.select_range(len(typed), tk.END)
-                                digits = "".join(ch for ch in pr if ch.isdigit())
-                                ent_price.delete(0, tk.END)
-                                ent_price.insert(0, digits)
-                                selected_existing[0] = (nm, pr)
-                                clear_suggestions()
-                                return "break"
+                                    ent_name.delete(0, tk.END); ent_name.insert(0, n)
+                                    d = "".join(ch for ch in p if ch.isdigit())
+                                    ent_price.delete(0, tk.END); ent_price.insert(0, d)
+                                    clear_sug()
+                                b2 = tk.Button(sug_frame, text=f"  {nm}   {pr}",
+                                               font=("Segoe UI", 9), bg="#e8f5e9",
+                                               fg="#155724", relief="flat", anchor="w",
+                                               cursor="hand2", command=pick)
+                                b2.pack(fill="x", pady=1)
+                                sug_btns.append(b2)
 
                     ent_name.bind("<KeyRelease>", on_name_type)
-                    ent_name.bind("<Tab>", on_tab_complete)
 
-                    tk.Label(add_win, text="Ціна (тільки цифри, грн додається автоматично):",
-                             bg=c["panel"], fg=c["text"]).pack(pady=(6,0))
-                    price_frame = tk.Frame(add_win, bg=c["panel"])
-                    price_frame.pack(pady=4)
-                    ent_price = tk.Entry(price_frame, width=10, font=("Segoe UI", 10))
+                    tk.Label(add_win, text="Ціна (грн):", bg=c["panel"], fg=c["text"],
+                             font=("Segoe UI", 10)).pack(pady=(8, 2))
+                    pf2 = tk.Frame(add_win, bg=c["panel"])
+                    pf2.pack(pady=2)
+                    ent_price = tk.Entry(pf2, width=10, font=("Segoe UI", 10))
                     ent_price.pack(side="left")
-                    tk.Label(price_frame, text=" грн", font=("Segoe UI", 10), bg=c["panel"], fg="#28a745").pack(side="left")
+                    tk.Label(pf2, text=" грн", font=("Segoe UI", 10),
+                             bg=c["panel"], fg="#28a745").pack(side="left")
 
-                    def only_digits_add(event):
-                        if event.keysym in ("Left", "Right", "Home", "End", "BackSpace", "Delete"):
-                            return
-                        pos = ent_price.index(tk.INSERT)
-                        raw = ent_price.get()
-                        val = "".join(c2 for c2 in raw if c2.isdigit())
+                    def only_dig(ev):
+                        if ev.keysym in ("Left","Right","Home","End","BackSpace","Delete"): return
+                        pos = ent_price.index(tk.INSERT); raw = ent_price.get()
+                        val = "".join(x for x in raw if x.isdigit())
                         if val != raw:
-                            ent_price.delete(0, tk.END)
-                            ent_price.insert(0, val)
+                            ent_price.delete(0, tk.END); ent_price.insert(0, val)
                             ent_price.icursor(min(pos, len(val)))
-                    ent_price.bind("<KeyRelease>", only_digits_add)
+                    ent_price.bind("<KeyRelease>", only_dig)
+
+                    tk.Label(add_win, text="Тип оплати:", bg=c["panel"], fg=c["text"],
+                             font=("Segoe UI", 10)).pack(pady=(8, 2))
+                    per_h = tk.BooleanVar(value=False)
+                    phf = tk.Frame(add_win, bg=c["panel"])
+                    phf.pack(pady=2)
+                    tk.Radiobutton(phf, text="За послугу (разово)", variable=per_h, value=False,
+                                   bg=c["panel"], fg=c["text"], selectcolor=c["bg"]).pack(side="left", padx=8)
+                    tk.Radiobutton(phf, text="За годину", variable=per_h, value=True,
+                                   bg=c["panel"], fg=c["text"], selectcolor=c["bg"]).pack(side="left", padx=8)
 
                     def do_add():
                         nm = ent_name.get().strip()
-                        pr_digits = ent_price.get().strip()
-                        if not nm or not pr_digits:
-                            messagebox.showwarning("Увага", "Заповніть обидва поля!", parent=add_win)
+                        pr_d = ent_price.get().strip()
+                        if not nm or not pr_d:
+                            messagebox.showwarning("Увага", "Заповніть назву і ціну!", parent=add_win)
                             return
-                        # Якщо вибрали існуючу — редагуємо її (знаходимо і оновлюємо)
-                        if selected_existing[0] is not None:
-                            old_nm = selected_existing[0][0]
-                            for sc_idx, (_, sc_items) in enumerate(SERVICES):
-                                for sc_ii, (sc_nm, _) in enumerate(sc_items):
-                                    if sc_nm == old_nm:
-                                        SERVICES[sc_idx][1][sc_ii] = (nm, f"{pr_digits} грн")
-                                        add_win.destroy()
-                                        rebuild_services()
-                                        return
-                        SERVICES[ci][1].append((nm, f"{pr_digits} грн"))
+                        is_ph = per_h.get()
+                        owner_n = curr_user if user_role == "doctor" else None
+                        price_lb = f"{pr_d} грн/год" if is_ph else f"{pr_d} грн"
+                        SERVICES[ci][1].append((nm, price_lb, owner_n, is_ph))
                         add_win.destroy()
+                        if collapsed_state.get(ci, True):
+                            collapsed_state[ci] = False
                         rebuild_services()
 
-                    tk.Button(add_win, text="➕ Додати / 💾 Зберегти", bg="#28a745", fg="white",
-                              relief="flat", command=do_add).pack(pady=10)
+                    tk.Button(add_win, text="➕ Додати послугу", bg="#28a745", fg="white",
+                              font=("Segoe UI", 10, "bold"), relief="flat",
+                              command=do_add).pack(pady=14)
+                    add_win.bind("<Return>", lambda e: do_add())
 
-                tk.Button(cat_header, text="➕ Додати послугу", font=("Segoe UI", 9),
-                          bg="#28a745", fg="white", relief="flat", cursor="hand2",
-                          command=add_service).pack(side="right")
+                tk.Button(body_frame, text="➕ Додати послугу",
+                          font=("Segoe UI", 9), bg="#28a745", fg="white",
+                          relief="flat", cursor="hand2",
+                          command=add_service).pack(anchor="w", pady=(4, 6), padx=2)
 
-            for item_idx, (name, price) in enumerate(items):
-                row = tk.Frame(cat_frame, bg=c["panel"])
-                row.pack(fill="x", padx=14, pady=2)
-                tk.Label(row, text=f"• {name}", font=("Segoe UI", 10),
-                         bg=c["panel"], fg=c["text"], anchor="w").pack(side="left")
-                price_lbl = tk.Label(row, text=price, font=("Segoe UI", 10, "bold"),
-                         bg=c["panel"], fg="#28a745", anchor="e")
-                price_lbl.pack(side="right" if not can_edit else "left", padx=(8,0))
+            for item_idx, item in enumerate(items):
+                name_s   = item[0]
+                price_s  = item[1]
+                owner_s  = item[2] if len(item) > 2 else None
+                per_h_s  = item[3] if len(item) > 3 else False
 
-                if can_edit:
+                row = tk.Frame(body_frame, bg=c["panel"])
+                row.pack(fill="x", pady=1)
+
+                owner_tag = ""
+                if owner_s:
+                    cur.execute("SELECT specialization, full_name FROM Users WHERE username=?", (owner_s,))
+                    or2 = cur.fetchone()
+                    if or2:
+                        fn = or2[1] or owner_s; sp = or2[0] or ""
+                        owner_tag = f"  [{fn}{', '+sp if sp else ''}]"
+                    else:
+                        owner_tag = f"  [{owner_s}]"
+
+                ph_tag = "  ⏱ /год" if per_h_s else ""
+                tk.Label(row, text=f"• {name_s}{owner_tag}{ph_tag}",
+                         font=("Segoe UI", 10), bg=c["panel"], fg=c["text"], anchor="w").pack(side="left")
+                tk.Label(row, text=price_s, font=("Segoe UI", 10, "bold"),
+                         bg=c["panel"], fg="#28a745").pack(side="left", padx=(8,0))
+
+                if can_edit and _can_edit_item(owner_s):
                     def edit_price(ci=cat_idx, ii=item_idx):
-                        old_name, old_price = SERVICES[ci][1][ii]
-                        # Витягуємо тільки цифри зі старої ціни
-                        old_digits = "".join(ch for ch in old_price if ch.isdigit())
-                        edit_win = tk.Toplevel(win)
-                        edit_win.title("Редагування послуги")
-                        edit_win.geometry("320x210")
-                        edit_win.configure(bg=c["panel"])
-                        tk.Label(edit_win, text="Назва:", bg=c["panel"], fg=c["text"]).pack(pady=(12,0))
-                        ent_n = tk.Entry(edit_win, width=35, font=("Segoe UI", 10))
-                        ent_n.insert(0, old_name)
-                        ent_n.pack(pady=3)
-                        tk.Label(edit_win, text="Ціна (тільки цифри):", bg=c["panel"], fg=c["text"]).pack()
-                        pf = tk.Frame(edit_win, bg=c["panel"])
-                        pf.pack(pady=3)
-                        ent_p = tk.Entry(pf, width=10, font=("Segoe UI", 10))
-                        ent_p.insert(0, old_digits)
-                        ent_p.pack(side="left")
-                        tk.Label(pf, text=" грн", font=("Segoe UI", 10), bg=c["panel"], fg="#28a745").pack(side="left")
-                        def only_digits_edit(event, ep=ent_p):
-                            # Пропускаємо навігаційні клавіші — не чіпаємо вміст
-                            if event.keysym in ("Left", "Right", "Home", "End", "BackSpace", "Delete"):
-                                return
-                            pos = ep.index(tk.INSERT)
-                            raw = ep.get()
-                            val = "".join(ch for ch in raw if ch.isdigit())
-                            if val != raw:
-                                ep.delete(0, tk.END)
-                                ep.insert(0, val)
-                                ep.icursor(min(pos, len(val)))
-                        ent_p.bind("<KeyRelease>", only_digits_edit)
-                        def do_save(ci=ci, ii=ii):
-                            nn = ent_n.get().strip()
-                            np_ = ent_p.get().strip()
-                            if not nn or not np_:
-                                messagebox.showwarning("Увага", "Заповніть поля!", parent=edit_win)
-                                return
-                            SERVICES[ci][1][ii] = (nn, f"{np_} грн")
-                            edit_win.destroy()
-                            rebuild_services()
-                        tk.Button(edit_win, text="💾 Зберегти", bg="#007BFF", fg="white",
-                                  relief="flat", command=do_save).pack(pady=10)
+                        oi = SERVICES[ci][1][ii]
+                        on2 = oi[0]; op = oi[1]; oo = oi[2] if len(oi)>2 else None
+                        oph = oi[3] if len(oi)>3 else False
+                        od = "".join(x for x in op if x.isdigit())
+                        ew = tk.Toplevel(win)
+                        ew.title("Редагування послуги")
+                        fit_window(ew, 340, 280)
+                        ew.configure(bg=c["panel"]); ew.resizable(False,False)
+                        tk.Label(ew, text="Назва:", bg=c["panel"], fg=c["text"],
+                                 font=("Segoe UI",10)).pack(pady=(12,2))
+                        en2 = tk.Entry(ew, width=36, font=("Segoe UI",10))
+                        en2.insert(0, on2); en2.pack(pady=3, padx=12)
+                        tk.Label(ew, text="Ціна:", bg=c["panel"], fg=c["text"],
+                                 font=("Segoe UI",10)).pack(pady=(6,2))
+                        pf3 = tk.Frame(ew, bg=c["panel"]); pf3.pack(pady=3)
+                        ep2 = tk.Entry(pf3, width=10, font=("Segoe UI",10))
+                        ep2.insert(0, od); ep2.pack(side="left")
+                        tk.Label(pf3, text=" грн", font=("Segoe UI",10),
+                                 bg=c["panel"], fg="#28a745").pack(side="left")
+                        def odg(ev, e=ep2):
+                            if ev.keysym in ("Left","Right","Home","End","BackSpace","Delete"): return
+                            pos=e.index(tk.INSERT); raw=e.get()
+                            val="".join(x for x in raw if x.isdigit())
+                            if val!=raw: e.delete(0,tk.END); e.insert(0,val); e.icursor(min(pos,len(val)))
+                        ep2.bind("<KeyRelease>", odg)
+                        tk.Label(ew, text="Тип оплати:", bg=c["panel"], fg=c["text"],
+                                 font=("Segoe UI",10)).pack(pady=(6,2))
+                        ph2v = tk.BooleanVar(value=oph)
+                        phf2 = tk.Frame(ew, bg=c["panel"]); phf2.pack()
+                        tk.Radiobutton(phf2, text="За послугу", variable=ph2v, value=False,
+                                       bg=c["panel"],fg=c["text"],selectcolor=c["bg"]).pack(side="left",padx=6)
+                        tk.Radiobutton(phf2, text="За годину", variable=ph2v, value=True,
+                                       bg=c["panel"],fg=c["text"],selectcolor=c["bg"]).pack(side="left",padx=6)
+                        def ds(ci2=ci,ii2=ii):
+                            nn=en2.get().strip(); np2=ep2.get().strip()
+                            if not nn or not np2:
+                                messagebox.showwarning("Увага","Заповніть поля!",parent=ew); return
+                            iph=ph2v.get()
+                            pl=f"{np2} грн/год" if iph else f"{np2} грн"
+                            SERVICES[ci2][1][ii2]=(nn,pl,oo,iph)
+                            ew.destroy(); rebuild_services()
+                        tk.Button(ew, text="💾 Зберегти", bg="#007BFF", fg="white",
+                                  relief="flat", font=("Segoe UI",10,"bold"),
+                                  command=ds).pack(pady=10)
+                        ew.bind("<Return>", lambda e: ds())
 
                     def delete_service(ci=cat_idx, ii=item_idx):
-                        sname = SERVICES[ci][1][ii][0]
-                        if messagebox.askyesno("Видалення", f"Видалити послугу «{sname}»?", parent=win):
-                            SERVICES[ci][1].pop(ii)
-                            rebuild_services()
+                        sn=SERVICES[ci][1][ii][0]
+                        if messagebox.askyesno("Видалення",f"Видалити «{sn}»?",parent=win):
+                            SERVICES[ci][1].pop(ii); rebuild_services()
 
-                    tk.Button(row, text="🗑️", font=("Segoe UI", 9), bg=c["panel"],
+                    tk.Button(row, text="🗑️", font=("Segoe UI",9), bg=c["panel"],
                               fg="#dc3545", relief="flat", cursor="hand2",
-                              command=delete_service).pack(side="right", padx=(2, 0))
-                    tk.Button(row, text="✏️", font=("Segoe UI", 9), bg=c["panel"],
+                              command=delete_service).pack(side="right", padx=(2,0))
+                    tk.Button(row, text="✏️", font=("Segoe UI",9), bg=c["panel"],
                               fg="#007BFF", relief="flat", cursor="hand2",
                               command=edit_price).pack(side="right")
 
-            tk.Frame(cat_frame, bg=c["panel"], height=8).pack()
-
     rebuild_services()
 
-    # Кнопка запису для пацієнта
     if curr_user:
         cur.execute("SELECT role FROM Users WHERE username=?", (curr_user,))
-        res = cur.fetchone()
-        if res and res[0] == "patient":
-            tk.Button(win, text="📅 Записатись до лікаря", font=("Segoe UI", 11, "bold"),
+        rr = cur.fetchone()
+        if rr and rr[0] == "patient":
+            tk.Button(win, text="📅 Записатись до лікаря", font=("Segoe UI",11,"bold"),
                       bg="#007BFF", fg="white", relief="flat", cursor="hand2",
                       command=lambda: (win.destroy(), open_booking())).pack(pady=12)
 
@@ -2306,12 +2530,12 @@ def open_booking(preselect_doctor=None):
 def _build_booking_window(preselect_doctor=None):
     _real_win = tk.Toplevel(root)
     _real_win.title("Запис до лікаря")
-    _real_win.geometry("560x680")
+    fit_window(_real_win, 560, 680)
     _real_win.resizable(False, True)
     c = COLORS[THEME_MODE]
     _real_win.configure(bg=c["panel"])
 
-    # ── Скролюємий контент ──
+    # Скролення контенту
     _main_canvas = tk.Canvas(_real_win, bg=c["panel"], highlightthickness=0)
     _main_sb = ttk.Scrollbar(_real_win, orient="vertical", command=_main_canvas.yview)
     _scroll_frame = tk.Frame(_main_canvas, bg=c["panel"])
@@ -2324,7 +2548,7 @@ def _build_booking_window(preselect_doctor=None):
     _real_win.bind("<MouseWheel>",
         lambda e: _main_canvas.yview_scroll(-1 * (e.delta // 120), "units"))
 
-    win = _scroll_frame  # alias для зручності
+    win = _scroll_frame  
 
     from datetime import date as _date_cls, timedelta as _tdelta, datetime as _dt_cls
     import calendar as _cal_mod
@@ -2332,11 +2556,12 @@ def _build_booking_window(preselect_doctor=None):
     tk.Label(win, text="📅 Запис до лікаря", font=("Segoe UI", 14, "bold"),
              bg=c["panel"], fg=c["text"]).pack(pady=(14, 6))
 
-    # ── Крок 1: вибір лікаря ──
+    # вибір лікаря
     tk.Label(win, text="Оберіть лікаря:", bg=c["panel"], fg=c["text"],
              font=("Segoe UI", 10)).pack()
     cur.execute("""SELECT username, full_name, specialization FROM Users
-                   WHERE role='doctor' ORDER BY full_name""")
+                   WHERE role='doctor' AND COALESCE(specialization,'') != 'Завідуючий'
+                   ORDER BY full_name""")
     doctors = cur.fetchall()
     doctor_labels = [f"{r[1]} ({r[2] or 'Лікар'})" for r in doctors]
     doctor_map = {f"{r[1]} ({r[2] or 'Лікар'})": r[0] for r in doctors}
@@ -2346,19 +2571,18 @@ def _build_booking_window(preselect_doctor=None):
                               state="readonly", width=38, font=("Segoe UI", 11))
     combo_doc.pack(pady=5)
 
-    # ── Розділювач (спочатку прихований) ──
+    # Розділювач (спочатку прихований) 
     sep_lbl = tk.Label(win, text="", bg=c["panel"])
 
-    # ── Крок 2+: дата, час, послуги, причина — спочатку приховані ──
+    # дата, час, послуги, причина — спочатку приховані
     steps_frame = tk.Frame(win, bg=c["panel"])
-    # НЕ pack'аємо — з'явиться після вибору лікаря
 
     _today = _date_cls.today()
     _max_date = _today + _tdelta(days=30)
     _cal_month = [_today.year, _today.month]
     _selected_date = [None]
 
-    # ── Міні-календар ──
+    # Міні-календар
     tk.Label(steps_frame, text="Оберіть дату прийому:", bg=c["panel"], fg=c["text"],
              font=("Segoe UI", 10)).pack(pady=(10, 0))
 
@@ -2465,7 +2689,7 @@ def _build_booking_window(preselect_doctor=None):
                         state="readonly")
     ent_date.pack(pady=(1, 0))
 
-    # ── Слоти часу ──
+    # Слоти часу
     ALL_TIME_SLOTS = ["08:00","08:30","09:00","09:30","10:00","10:30",
                       "11:00","11:30","12:00","13:00","13:30","14:00",
                       "14:30","15:00","15:30","16:00","16:30","17:00"]
@@ -2510,28 +2734,42 @@ def _build_booking_window(preselect_doctor=None):
                 from datetime import datetime as _dtn
                 now_time = _dtn.now().time()
 
-            cur.execute("SELECT username FROM Users WHERE role='doctor' AND username!=?", (doc_username,))
-            other_docs = [r[0] for r in cur.fetchall()]
-            morning_taken = 0; evening_taken = 0
-            for od in other_docs:
-                cur.execute("SELECT appt_time FROM Appointments WHERE doctor_username=? AND appt_date=? AND status!='cancelled'",
-                            (od, iso_date))
-                od_slots = {r[0] for r in cur.fetchall()}
-                morning_taken += len(od_slots & MORNING_SLOTS)
-                evening_taken += len(od_slots & EVENING_SLOTS)
-
-            doc_taken_morning = len(taken_by_doc & MORNING_SLOTS)
-            doc_taken_evening = len(taken_by_doc & EVENING_SLOTS)
-
-            if doc_taken_morning >= doc_taken_evening:
-                shift_blocked = EVENING_SLOTS
+            # Зміни по тижнях (чергування всередині спеціальності)
+            # Беру всіх лікарів тієї ж спеціальності відсортованих по username
+            cur.execute("SELECT specialization FROM Users WHERE username=?", (doc_username,))
+            _sr = cur.fetchone()
+            doc_spec = (_sr[0] or "") if _sr else ""
+            cur.execute("""SELECT username FROM Users
+                           WHERE role='doctor' AND COALESCE(specialization,'')=?
+                           ORDER BY username""", (doc_spec,))
+            spec_docs = [r[0] for r in cur.fetchall()]
+            # Порядковий номер цього лікаря серед колег по спеціальності (0, 1, 2…)
+            doc_pos = spec_docs.index(doc_username) if doc_username in spec_docs else 0
+            iso_week = _selected_date[0].isocalendar()[1]
+            # Парний тиждень: позиція 0 → перша зміна (ранок), позиція 1 => друга (вечір)
+            # Непарний тиждень: позиція 0 → друга зміна (вечір), позиція 1 => перша (ранок)
+            in_first_shift = (doc_pos % 2 == 0) == (iso_week % 2 == 0)
+            if in_first_shift:
+                shift_blocked = EVENING_SLOTS   # перша зміна: ранкові слоти доступні
             else:
-                shift_blocked = MORNING_SLOTS
+                shift_blocked = MORNING_SLOTS   # друга зміна: вечірні слоти доступні
 
         if not iso_date:
             tk.Label(slots_frame, text="Оберіть дату для перегляду слотів",
                      font=("Segoe UI", 9), bg=c["panel"], fg="#6c757d").grid(row=0, column=0, columnspan=6, pady=8)
             return
+
+        # Показуємо яка зміна у лікаря
+        shift_name = "🌅 Перша зміна (ранок)" if shift_blocked == EVENING_SLOTS else "🌆 Друга зміна (вечір)"
+        shift_color = "#155724" if shift_blocked == EVENING_SLOTS else "#004085"
+        # Видаляємо старий лейбл зміни якщо є
+        for w2 in slots_outer.winfo_children():
+            if getattr(w2, '_is_shift_label', False):
+                w2.destroy()
+        shift_info = tk.Label(slots_outer, text=f"Зміна лікаря: {shift_name}",
+                              font=("Segoe UI", 9, "bold"), bg=c["panel"], fg=shift_color)
+        shift_info._is_shift_label = True
+        shift_info.pack(before=slots_frame, pady=(0, 2))
 
         cols_per_row = 6
         for idx, slot in enumerate(ALL_TIME_SLOTS):
@@ -2617,7 +2855,7 @@ def _build_booking_window(preselect_doctor=None):
                      font=("Segoe UI", 7), padx=3, pady=1,
                      relief="flat").pack(side="left", padx=2)
 
-    # ── Послуги ──
+    # Послуги 
     SPEC_CAT_MAP = {
         "окуліст": "👁️", "офтальмолог": "👁️",
         "кардіолог": "🫀", "хірург": "🦴",
@@ -2642,7 +2880,7 @@ def _build_booking_window(preselect_doctor=None):
     def open_service_picker():
         picker = tk.Toplevel(_real_win)
         picker.title("Вибір послуг")
-        picker.geometry("600x650")
+        fit_window(picker, 600, 650)
         picker.minsize(520, 500)
         picker.configure(bg=c["panel"])
         picker.grab_set()
@@ -2680,39 +2918,116 @@ def _build_booking_window(preselect_doctor=None):
         ALWAYS_CATS = {"🧪 аналізи та діагностика", "💉 процедури",
                        "🩺 консультації (загальні)", "🩺 консультації"}
 
+        # Стан згортання категорій у вікні вибору послуг: за замовчуванням всі згорнуті
+        picker_collapsed = {}
+
         def update_live_total(*args):
             total = sum(cost for nm, cost, v in check_vars if v.get())
             live_total_lbl.config(text=f"Обрано: {total} грн" if total > 0 else "")
 
-        for cat, items in SERVICES:
-            cat_lower = cat.lower()
-            is_general = any(ac in cat_lower for ac in ALWAYS_CATS)
-            is_spec_cat = _show_emoji and cat.startswith(_show_emoji)
-            if not is_general and not is_spec_cat and _show_emoji:
-                continue
-            tk.Label(sf_p, text=cat, font=("Segoe UI", 10, "bold"),
-                     bg=c["panel"], fg="#007BFF").pack(anchor="w", padx=8, pady=(6, 2))
-            for name, price_str in items:
-                digits = "".join(ch for ch in price_str if ch.isdigit())
-                cost = int(digits) if digits else 0
-                var = tk.BooleanVar(value=any(n == name for n, _ in selected_services))
-                var.trace_add("write", update_live_total)
-                row_f = tk.Frame(sf_p, bg=c["panel"], cursor="hand2")
-                row_f.pack(fill="x", padx=10, pady=2)
-                chk = tk.Checkbutton(row_f, variable=var, bg=c["panel"], fg=c["text"],
-                                     activebackground=c["panel"], selectcolor=c["bg"],
-                                     font=("Segoe UI", 11))
-                chk.pack(side="left")
-                name_lbl = tk.Label(row_f, text=name, font=("Segoe UI", 10),
-                                    bg=c["panel"], fg=c["text"], anchor="w", cursor="hand2")
-                name_lbl.pack(side="left", fill="x", expand=True)
-                price_color = "#6c757d" if cost == 0 else "#28a745"
-                tk.Label(row_f, text=price_str, font=("Segoe UI", 10, "bold"),
-                         bg=c["panel"], fg=price_color).pack(side="right", padx=8)
-                def _toggle(v=var): v.set(not v.get())
-                row_f.bind("<Button-1>", lambda e, v=var: _toggle(v))
-                name_lbl.bind("<Button-1>", lambda e, v=var: _toggle(v))
-                check_vars.append((name, cost, var))
+        def rebuild_picker_cats():
+            """Перебудовує список категорій у вікні вибору послуг."""
+            for w in sf_p.winfo_children():
+                w.destroy()
+
+            for cat_i, (cat, items) in enumerate(SERVICES):
+                cat_lower = cat.lower()
+                is_general = any(ac in cat_lower for ac in ALWAYS_CATS)
+                is_spec_cat = _show_emoji and cat.startswith(_show_emoji)
+                # Перевірка чи категорія взагалі належить до якоїсь спеціальної (з SPEC_CAT_MAP)
+                is_any_spec_cat = any(cat.startswith(em) for em in SPEC_CAT_MAP.values())
+                # Якщо лікар має спеціальну категорію — ховаємо лише ЧУЖІ спеціальні категорії;
+                # загальні та нові (не прив'язані до жодного спеціаліста) — завжди показуємо
+                if _show_emoji and not is_general and not is_spec_cat and is_any_spec_cat:
+                    continue
+
+                # Підраховування кількостф обраних у цій категорії
+                cat_selected = sum(
+                    1 for nm, cost, v in check_vars
+                    if v.get() and any(it[0] == nm for it in items)
+                )
+
+                is_col = picker_collapsed.get(cat_i, True)
+
+                # Заголовок категорії
+                cat_hdr = tk.Frame(sf_p, bg="#e8f0fe", cursor="hand2", relief="flat", bd=0)
+                cat_hdr.pack(fill="x", padx=4, pady=(4, 0))
+
+                arrow_txt = "▶" if is_col else "▼"
+                sel_hint = f"  ✔ {cat_selected}" if cat_selected > 0 else ""
+                arrow_l = tk.Label(cat_hdr, text=arrow_txt, font=("Segoe UI", 9),
+                                   bg="#e8f0fe", fg="#0056b3", cursor="hand2")
+                arrow_l.pack(side="left", padx=(6, 2), pady=3)
+                tk.Label(cat_hdr, text=cat, font=("Segoe UI", 10, "bold"),
+                         bg="#e8f0fe", fg="#0056b3", anchor="w", cursor="hand2").pack(
+                    side="left", fill="x", expand=True, pady=3)
+                tk.Label(cat_hdr, text=f"({len(items)} посл.){sel_hint}",
+                         font=("Segoe UI", 8), bg="#e8f0fe", fg="#0056b3").pack(
+                    side="right", padx=6, pady=3)
+
+                # Тіло категорії (список послуг)
+                body_cat = tk.Frame(sf_p, bg=c["panel"])
+                if not is_col:
+                    body_cat.pack(fill="x", padx=4, pady=(0, 2))
+
+                def _toggle_cat(ci=cat_i, bf=body_cat, al=arrow_l):
+                    new_v = not picker_collapsed.get(ci, True)
+                    picker_collapsed[ci] = new_v
+                    if new_v:
+                        bf.pack_forget()
+                        al.config(text="▶")
+                    else:
+                        bf.pack(fill="x", padx=4, pady=(0, 2))
+                        al.config(text="▼")
+                    canvas_p.configure(scrollregion=canvas_p.bbox("all"))
+
+                for w3 in cat_hdr.winfo_children():
+                    w3.bind("<Button-1>", lambda e, t=_toggle_cat: t())
+                cat_hdr.bind("<Button-1>", lambda e, t=_toggle_cat: t())
+
+                # Наповнення тіла послугами
+                for item_data in items:
+                    name = item_data[0]
+                    price_str = item_data[1]
+                    item_owner = item_data[2] if len(item_data) > 2 else None
+                    digits = "".join(ch for ch in price_str if ch.isdigit())
+                    cost = int(digits) if digits else 0
+                    # Перевіряємо чи послуга вже є у check_vars — беремо існуючу змінну
+                    existing = next((v for nm, cs, v in check_vars if nm == name), None)
+                    if existing is None:
+                        var = tk.BooleanVar(value=any(n == name for n, _ in selected_services))
+                        var.trace_add("write", update_live_total)
+                        check_vars.append((name, cost, var))
+                    else:
+                        var = existing
+                    row_f = tk.Frame(body_cat, bg=c["panel"], cursor="hand2")
+                    row_f.pack(fill="x", padx=10, pady=2)
+                    chk = tk.Checkbutton(row_f, variable=var, bg=c["panel"], fg=c["text"],
+                                         activebackground=c["panel"], selectcolor=c["bg"],
+                                         font=("Segoe UI", 11))
+                    chk.pack(side="left")
+                    owner_tag = ""
+                    if item_owner:
+                        cur.execute("SELECT full_name, specialization FROM Users WHERE username=?", (item_owner,))
+                        _or = cur.fetchone()
+                        if _or:
+                            _fname = (_or[0] or item_owner).strip()
+                            _spec = (_or[1] or "").strip()
+                            owner_tag = "  [" + _fname + (", " + _spec if _spec else "") + "]"
+                        else:
+                            owner_tag = "  [" + item_owner + "]"
+                    display_name = name + owner_tag
+                    name_lbl = tk.Label(row_f, text=display_name, font=("Segoe UI", 10),
+                                        bg=c["panel"], fg=c["text"], anchor="w", cursor="hand2")
+                    name_lbl.pack(side="left", fill="x", expand=True)
+                    price_color = "#6c757d" if cost == 0 else "#28a745"
+                    tk.Label(row_f, text=price_str, font=("Segoe UI", 10, "bold"),
+                             bg=c["panel"], fg=price_color).pack(side="right", padx=8)
+                    def _toggle(v=var): v.set(not v.get())
+                    row_f.bind("<Button-1>", lambda e, v=var: _toggle(v))
+                    name_lbl.bind("<Button-1>", lambda e, v=var: _toggle(v))
+
+        rebuild_picker_cats()
 
         update_live_total()
 
@@ -2739,7 +3054,7 @@ def _build_booking_window(preselect_doctor=None):
                               relief="flat", cursor="hand2", command=open_service_picker)
     services_btn.pack(pady=4)
 
-    # ── Причина ──
+    # Причина 
     tk.Label(steps_frame, text="Причина звернення:", bg=c["panel"], fg=c["text"],
              font=("Segoe UI", 10)).pack(pady=(6, 0))
     _bk_bg2 = c["panel"] if THEME_MODE == "dark" else "#FFFFFF"
@@ -2748,7 +3063,7 @@ def _build_booking_window(preselect_doctor=None):
                           insertbackground=c["text"])
     ent_reason.pack(pady=4)
 
-    # ── Показуємо кроки 2+ після вибору лікаря ──
+    # Показуємо кроки після вибору лікаря 
     def _on_doctor_selected(*_):
         if doctor_var.get():
             steps_frame.pack(fill="x")
@@ -2759,7 +3074,7 @@ def _build_booking_window(preselect_doctor=None):
 
     doctor_var.trace_add("write", _on_doctor_selected)
 
-    # ── Кнопка Submit — прилипає знизу реального вікна ──
+    # Кнопка підтвердження 
     def submit_booking():
         doc_label = doctor_var.get()
         date_str = ent_date_var.get().strip()
@@ -2912,7 +3227,7 @@ def open_my_requests():
 def _build_my_requests_window():
     win = tk.Toplevel(root)
     win.title("Мої запити")
-    win.geometry("850x500")
+    fit_window(win, 850, 500)
     c = COLORS[THEME_MODE]
     win.configure(bg=c["bg"])
 
@@ -2934,7 +3249,7 @@ def _build_my_requests_window():
     tree.column("Статус", width=120)
     tree.pack(fill="both", expand=True, padx=10, pady=5)
 
-    # Detail panel for full reason text
+    # Панелька деталей для повного тексту причини
     req_detail_lbl = tk.Label(win, text="", font=("Segoe UI", 9), wraplength=820,
                               bg=c["bg"], fg=c["text"], anchor="w", justify="left", padx=10)
     req_detail_lbl.pack(fill="x", padx=10, pady=(0, 3))
@@ -3000,7 +3315,7 @@ def open_doctor_appointments():
 def _build_doctor_appointments_window():
     win = tk.Toplevel(root)
     win.title("Мої записи пацієнтів")
-    win.geometry("900x530")
+    fit_window(win, 900, 530)
     c = COLORS[THEME_MODE]
     win.configure(bg=c["bg"])
 
@@ -3032,7 +3347,7 @@ def _build_doctor_appointments_window():
     tree.column("Статус", width=130)
     tree.pack(fill="both", expand=True, padx=10, pady=(8, 2))
 
-    # Detail panel — shows full reason text on row select
+    # Панель деталей — показує повний текст причини при виборі рядка
     detail_lbl = tk.Label(win, text="", font=("Segoe UI", 9), wraplength=860,
                           bg=c["bg"], fg=c["text"], anchor="w", justify="left",
                           relief="flat", padx=10)
@@ -3086,8 +3401,8 @@ def _build_doctor_appointments_window():
     _ALLOWED_TRANSITIONS = {
         "pending":   {"confirmed", "cancelled"},
         "confirmed": {"done", "cancelled"},
-        "done":      set(),   # фінальний — нічого
-        "cancelled": set(),   # фінальний — нічого
+        "done":      set(),  
+        "cancelled": set(),  
     }
     _STATUS_LABELS_UA = {
         "pending": "⏳ Очікує", "confirmed": "✅ Підтверджено",
@@ -3100,7 +3415,7 @@ def _build_doctor_appointments_window():
             messagebox.showwarning("Увага", "Оберіть запис!", parent=win)
             return
         appt_id = tree.item(sel[0])["values"][0]
-        # Отримуємо поточний статус з БД (не з відображення)
+        # Отримання поточного статусу з БД
         cur.execute("SELECT status FROM Appointments WHERE appt_id=?", (appt_id,))
         row_db = cur.fetchone()
         if not row_db:
@@ -3151,7 +3466,7 @@ def update_navigation(role=None):
         label_subtitle.pack()
         return
 
-    # 3. Увійшли тоді показуємо меню залежно від ролі
+    #  Якщо увійшли тоді показуємо меню залежно від ролі
     label_subtitle.pack_forget()
 
     if role in ("admin", "doctor"):
@@ -3165,8 +3480,10 @@ def update_navigation(role=None):
         label_title.config(text="Знайдіть свого лікаря", fg="#212529")
 
     search_bar.pack(ipadx=10, ipady=5)
+    # Одразу показуємо правильну підказку при появі пошуку
+    _set_placeholder_text()
 
-    # 4. Кнопки залежно від ролі
+    #  Кнопки залежно від ролі
     if role == "admin":
         cur.execute("SELECT COUNT(*) FROM Users WHERE role = 'pending_doctor'")
         count = cur.fetchone()[0]
@@ -3198,7 +3515,7 @@ def update_navigation(role=None):
         btn.pack(side="left", padx=10)
 
         def _nav_enter(e, b=btn):
-            # Read theme at hover time — always correct even after theme switch
+            # Зчитання теми при наведенні — завжди актуально навіть після перемикання теми
             if THEME_MODE == "dark":
                 b.configure(bg="#555555", fg="white")
             else:
